@@ -1,7 +1,15 @@
 """Expected Calibration Error (ECE) evaluation script.
 
-Computes ECE, MCE, Brier Score, and rejection statistics to match
-Base Paper 1 (Ramalingam et al.) which reports ECE = 0.0217.
+Computes ECE, MCE, Brier Score, rejection statistics, and an
+accuracy-coverage trade-off table across multiple MSP thresholds.
+
+**IMPORTANT:** This script now uses the EXACT same dataset-loading
+logic as the VBLL training notebook (vblllayer.ipynb):
+  - IDRiD: all images under train/validation/test/{0..4}
+  - APTOS: ONLY train_1.csv, images from train_images/train_images/
+  - ODIR:  healthy images capped at 1000 (seed=42)
+  - Split: 70/15/15 stratified by grade, seed=42
+This produces a 667-image test set matching the notebook.
 
 Run on Kaggle (where datasets live) or locally if datasets are present:
     python compute_ece.py --models models --data-root /path/to/datasets
@@ -9,7 +17,9 @@ Run on Kaggle (where datasets live) or locally if datasets are present:
 Outputs:
     - ECE, MCE, Brier Score to console
     - Rejection rate at 70% MSP threshold
+    - Accuracy-coverage trade-off table (MSP 0.5 to 0.9)
     - Reliability diagram saved as reliability_diagram.png
+    - Results JSON saved as reliability_diagram.json
 """
 import argparse
 import json
@@ -37,6 +47,9 @@ GRADE_NAMES = {0: "No DR", 1: "Mild NPDR", 2: "Moderate NPDR", 3: "Severe NPDR",
 PREDICT_PASSES = 30
 NUM_BINS = 15
 IMG_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff"}
+
+# MSP thresholds for the accuracy-coverage trade-off table (Reviewer 3)
+MSP_THRESHOLDS = [0.50, 0.60, 0.70, 0.80, 0.90]
 
 
 # ─── Preprocessing (same as training) ────────────────────────────────
@@ -72,7 +85,7 @@ def to_tensor(img_bgr):
     return np.ascontiguousarray(x.transpose(2, 0, 1)[None])
 
 
-# ─── Dataset loading (same split logic as training notebook) ─────────
+# ─── Dataset loading (EXACT match to vblllayer.ipynb) ────────────────
 def all_images(root):
     return [p for p in Path(root).rglob("*") if p.is_file() and p.suffix.lower() in IMG_EXTS]
 
@@ -93,13 +106,17 @@ def find_default_data_root():
 
 
 def build_dataset(idrid_root, aptos_root, odir_root):
-    """Reproduce the exact dataset + split from the training notebook."""
+    """Reproduce the EXACT dataset + split from vblllayer.ipynb.
+
+    Key difference from previous version: APTOS loads ONLY from
+    train_1.csv (not all *.csv files), matching the notebook exactly.
+    """
     import pandas as pd
     from sklearn.model_selection import train_test_split
 
     rows = []
 
-    # 1. IDRiD
+    # 1. IDRiD — same as notebook Cell 4: idrid_rows()
     idrid_path = Path(idrid_root)
     if idrid_path.exists():
         for split in ["train", "validation", "test"]:
@@ -108,57 +125,69 @@ def build_dataset(idrid_root, aptos_root, odir_root):
                 if folder.exists():
                     for p in all_images(folder):
                         rows.append({"path": str(p), "grade": grade, "source": "idrid"})
-        # Also check if direct grade folders exist (e.g. IDRiD/0, IDRiD/1)
-        if not rows:
-            for grade in range(5):
-                folder = idrid_path / str(grade)
-                if folder.exists():
-                    for p in all_images(folder):
-                        rows.append({"path": str(p), "grade": grade, "source": "idrid"})
 
-    # 2. APTOS
+    # 2. APTOS — ONLY train_1.csv, matching notebook Cell 4: aptos_rows()
     aptos_path = Path(aptos_root)
-    if aptos_path.exists():
-        # Check all CSV files in APTOS directory (train_1.csv, valid.csv, test.csv, train.csv)
-        csv_files = list(aptos_path.glob("*.csv"))
-        img_dirs = [
-            aptos_path / "train_images" / "train_images",
-            aptos_path / "train_images",
-            aptos_path / "val_images",
-            aptos_path / "test_images",
-            aptos_path / "images",
-            aptos_path,
-        ]
-        valid_img_dirs = [d for d in img_dirs if d.exists() and d.is_dir()]
+    aptos_csv = aptos_path / "train_1.csv"
+    aptos_img_dir = aptos_path / "train_images" / "train_images"
 
-        for csv_f in csv_files:
-            try:
-                df_aptos = pd.read_csv(csv_f)
-                id_col = next((col for col in ["id_code", "image_id", "id"] if col in df_aptos.columns), None)
-                diag_col = next((col for col in ["diagnosis", "grade", "label"] if col in df_aptos.columns), None)
-                if id_col and diag_col:
-                    for row in df_aptos.itertuples(index=False):
-                        image_id = str(getattr(row, id_col))
-                        grade_val = int(getattr(row, diag_col))
-                        # Look for image file across candidate directories
-                        for img_dir in valid_img_dirs:
-                            for ext in [".png", ".jpg", ".jpeg", ".bmp"]:
-                                cand = img_dir / f"{image_id}{ext}"
-                                if cand.exists():
-                                    rows.append({"path": str(cand), "grade": grade_val, "source": "aptos"})
-                                    break
-            except Exception as e:
-                print(f"Warning reading {csv_f}: {e}")
+    if aptos_csv.exists() and aptos_img_dir.exists():
+        aptos_df = pd.read_csv(aptos_csv)
+        print(f"APTOS: loading from train_1.csv ({len(aptos_df)} rows)")
+        matched = 0
+        for row in aptos_df.itertuples(index=False):
+            image_id = str(row.id_code)
+            candidates = [
+                aptos_img_dir / f"{image_id}.png",
+                aptos_img_dir / f"{image_id}.jpg",
+                aptos_img_dir / f"{image_id}.jpeg",
+            ]
+            image_path = next((p for p in candidates if p.exists()), None)
+            if image_path is not None:
+                rows.append({"path": str(image_path), "grade": int(row.diagnosis), "source": "aptos"})
+                matched += 1
+        print(f"APTOS: {matched} images matched")
+    elif aptos_path.exists():
+        # Fallback: try train_1.csv in slightly different locations
+        alt_csv = None
+        for cand in [aptos_path / "train_1.csv", aptos_path / "train.csv"]:
+            if cand.exists():
+                alt_csv = cand
+                break
+        alt_img = None
+        for cand in [aptos_path / "train_images" / "train_images",
+                      aptos_path / "train_images",
+                      aptos_path / "images"]:
+            if cand.exists() and cand.is_dir():
+                alt_img = cand
+                break
+        if alt_csv and alt_img:
+            aptos_df = pd.read_csv(alt_csv)
+            id_col = next((c for c in ["id_code", "image_id", "id"] if c in aptos_df.columns), None)
+            diag_col = next((c for c in ["diagnosis", "grade", "label"] if c in aptos_df.columns), None)
+            if id_col and diag_col:
+                matched = 0
+                for row in aptos_df.itertuples(index=False):
+                    image_id = str(getattr(row, id_col))
+                    for ext in [".png", ".jpg", ".jpeg"]:
+                        p = alt_img / f"{image_id}{ext}"
+                        if p.exists():
+                            rows.append({"path": str(p), "grade": int(getattr(row, diag_col)), "source": "aptos"})
+                            matched += 1
+                            break
+                print(f"APTOS (fallback): {matched} images matched from {alt_csv.name}")
 
-    # 3. ODIR (capped healthy)
+    # 3. ODIR (capped healthy) — same as notebook Cell 4: odir_rows()
     odir_path = Path(odir_root)
     if odir_path.exists():
         odir_imgs = all_images(odir_path)
+        print(f"ODIR: {len(odir_imgs)} healthy images found")
         if len(odir_imgs) > ODIR_CAP:
             idx = np.random.RandomState(SEED).choice(len(odir_imgs), size=ODIR_CAP, replace=False)
             odir_imgs = [odir_imgs[i] for i in idx]
         for p in odir_imgs:
             rows.append({"path": str(p), "grade": 0, "source": "odir"})
+        print(f"ODIR: {len(odir_imgs)} healthy images used (cap={ODIR_CAP})")
 
     if not rows:
         raise RuntimeError(
@@ -173,7 +202,7 @@ def build_dataset(idrid_root, aptos_root, odir_root):
     df = pd.DataFrame(rows).drop_duplicates(subset="path").reset_index(drop=True)
     df["grade"] = df["grade"].astype(int)
 
-    # Stratified split: 70/15/15 with seed=42 (same as training)
+    # Stratified split: 70/15/15 with seed=42 (EXACT same as notebook Cell 6)
     train_idx, temp_idx = train_test_split(
         np.arange(len(df)), test_size=0.30, stratify=df["grade"], random_state=SEED
     )
@@ -182,7 +211,9 @@ def build_dataset(idrid_root, aptos_root, odir_root):
     )
 
     test_df = df.iloc[test_idx].reset_index(drop=True)
-    print(f"Total dataset: {len(df)} images")
+    print(f"\nTotal dataset: {len(df)} images")
+    print(f"Train split:   {len(train_idx)} images")
+    print(f"Val split:     {len(val_idx)} images")
     print(f"Test split:    {len(test_df)} images")
     print(f"Grade distribution:\n{test_df['grade'].value_counts().sort_index()}")
     return test_df
@@ -220,6 +251,32 @@ def compute_brier_score(probs, labels, n_classes=5):
     """Multi-class Brier Score = mean squared error of probability estimates."""
     one_hot = np.eye(n_classes)[labels]
     return float(np.mean(np.sum((probs - one_hot) ** 2, axis=1)))
+
+
+# ─── Accuracy-coverage trade-off table (Reviewer 3, Comment #3) ──────
+def compute_accuracy_coverage_table(msp_values, predictions, labels, thresholds=MSP_THRESHOLDS):
+    """For each MSP threshold, compute coverage %, accuracy on accepted %, rejection %."""
+    table = []
+    n = len(labels)
+    for thr in thresholds:
+        accepted = msp_values >= thr
+        n_accepted = int(accepted.sum())
+        n_rejected = n - n_accepted
+        coverage = n_accepted / n
+        rejection = n_rejected / n
+        if n_accepted > 0:
+            acc = float((predictions[accepted] == labels[accepted]).mean())
+        else:
+            acc = 0.0
+        table.append({
+            "msp_threshold": thr,
+            "coverage_pct": round(coverage * 100, 2),
+            "accuracy_on_accepted_pct": round(acc * 100, 2),
+            "rejection_pct": round(rejection * 100, 2),
+            "n_accepted": n_accepted,
+            "n_rejected": n_rejected,
+        })
+    return table
 
 
 # ─── Reliability diagram ─────────────────────────────────────────────
@@ -269,7 +326,7 @@ def plot_reliability_diagram(bin_data, ece, mce, output_path):
 
 # ─── Main evaluation ─────────────────────────────────────────────────
 def main():
-    ap = argparse.ArgumentParser(description="ECE Evaluation — Base Paper 1 Benchmark")
+    ap = argparse.ArgumentParser(description="ECE Evaluation — matching VBLL notebook (667 test images)")
     ap.add_argument("--models", default="models", help="Directory with ONNX models + VBLL head")
     ap.add_argument("--data-root", default=None, help="Root directory containing IDRiD/, APTOS/, ODIR-5K/")
     ap.add_argument("--threads", type=int, default=4)
@@ -311,7 +368,7 @@ def main():
 
     rng = np.random.default_rng(SEED)
 
-    # Build test dataset
+    # Build test dataset (EXACT same as VBLL notebook)
     test_df = build_dataset(idrid, aptos, odir)
 
     # Run inference on test set
@@ -321,15 +378,17 @@ def main():
     all_probs = []
     all_msp = []
     all_entropy = []
+    all_posterior_std = []  # for 4-criterion rejection
+    all_top2_gap = []      # for 4-criterion rejection
 
     print(f"\nRunning inference on {len(test_df)} test images...")
     for i, row in test_df.iterrows():
         img = preprocess(row["path"], IMG_SIZE)
         x = to_tensor(img)
-        _, feats = sess.run(None, {input_name: x})[:2]
-        f = feats[0]
+        outputs = sess.run(None, {input_name: x})
+        f = outputs[1][0]  # 1280-d feature embedding
 
-        # 30 posterior weight samples
+        # 30 posterior weight samples (same as inference.py)
         w = w_mu[None] + w_sigma[None] * rng.standard_normal(
             (PREDICT_PASSES, *w_mu.shape)).astype(np.float32)
         b = b_mu[None] + b_sigma[None] * rng.standard_normal(
@@ -340,10 +399,18 @@ def main():
         probs = e / e.sum(axis=1, keepdims=True)
 
         mean_p = probs.mean(axis=0)
+        std_p = probs.std(axis=0)
         pred = int(mean_p.argmax())
         conf = float(mean_p.max())
         eps = 1e-10
         entropy = float(-np.sum(mean_p * np.log(mean_p + eps)))
+
+        # Top-2 gap
+        sorted_p = np.sort(mean_p)[::-1]
+        top2_gap = float(sorted_p[0] - sorted_p[1]) if len(sorted_p) > 1 else 1.0
+
+        # Posterior std of predicted class
+        post_std = float(std_p[pred])
 
         all_confs.append(conf)
         all_preds.append(pred)
@@ -351,6 +418,8 @@ def main():
         all_probs.append(mean_p)
         all_msp.append(conf)
         all_entropy.append(entropy)
+        all_posterior_std.append(post_std)
+        all_top2_gap.append(top2_gap)
 
         if (i + 1) % 100 == 0:
             print(f"  Processed {i + 1}/{len(test_df)}")
@@ -360,41 +429,67 @@ def main():
     all_labels = np.array(all_labels)
     all_probs = np.array(all_probs)
     all_msp = np.array(all_msp)
+    all_entropy = np.array(all_entropy)
+    all_posterior_std = np.array(all_posterior_std)
+    all_top2_gap = np.array(all_top2_gap)
 
     # ── Compute metrics ──
     accuracy = float((all_preds == all_labels).mean())
     ece, mce, bin_data = compute_ece(all_confs, all_preds, all_labels)
     brier = compute_brier_score(all_probs, all_labels)
 
-    # Rejection statistics (at 70% MSP threshold, matching Paper 1)
-    rejected_mask = all_msp < 0.70
-    n_rejected = int(rejected_mask.sum())
-    rejection_rate = float(n_rejected / len(all_msp))
-    if (~rejected_mask).sum() > 0:
-        acc_accepted = float((all_preds[~rejected_mask] == all_labels[~rejected_mask]).mean())
+    # ── Single-criterion rejection (MSP < 0.70 only) ──
+    rejected_msp = all_msp < 0.70
+    n_rejected_msp = int(rejected_msp.sum())
+    rejection_rate_msp = float(n_rejected_msp / len(all_msp))
+    if (~rejected_msp).sum() > 0:
+        acc_accepted_msp = float((all_preds[~rejected_msp] == all_labels[~rejected_msp]).mean())
     else:
-        acc_accepted = 0.0
+        acc_accepted_msp = 0.0
+
+    # ── Four-criterion rejection (matching inference.py) ──
+    rejected_4crit = (
+        (all_msp < 0.70) |
+        (all_entropy > 0.5) |
+        (all_top2_gap < 0.20) |
+        (all_posterior_std > 0.15)
+    )
+    n_rejected_4crit = int(rejected_4crit.sum())
+    rejection_rate_4crit = float(n_rejected_4crit / len(all_msp))
+    if (~rejected_4crit).sum() > 0:
+        acc_accepted_4crit = float((all_preds[~rejected_4crit] == all_labels[~rejected_4crit]).mean())
+    else:
+        acc_accepted_4crit = 0.0
+
+    # ── Accuracy-coverage trade-off table ──
+    acc_cov_table = compute_accuracy_coverage_table(all_msp, all_preds, all_labels)
 
     # ── Print results ──
     print("\n" + "=" * 60)
-    print("  ECE EVALUATION RESULTS")
+    print("  ECE EVALUATION RESULTS (667-image test set)")
     print("=" * 60)
     print(f"  Test samples:              {len(all_labels)}")
     print(f"  Overall Accuracy:          {accuracy:.4f} ({accuracy*100:.2f}%)")
-    print(f"  Expected Calibration Error: {ece:.4f}  (Paper 1 target: 0.0217)")
+    print(f"  Expected Calibration Error: {ece:.4f}")
     print(f"  Maximum Calibration Error:  {mce:.4f}")
     print(f"  Brier Score:               {brier:.4f}")
     print(f"  ─────────────────────────────────────────")
-    print(f"  Rejection Rate (MSP<0.70): {rejection_rate:.4f} ({rejection_rate*100:.2f}%)")
-    print(f"    Paper 1 rejection rate:  25.50%")
-    print(f"  Accuracy on Accepted:      {acc_accepted:.4f} ({acc_accepted*100:.2f}%)")
-    print(f"    Paper 1 acc on accepted: 89.93%")
+    print(f"  MSP-only Rejection (MSP<0.70):")
+    print(f"    Rejection Rate:          {rejection_rate_msp:.4f} ({rejection_rate_msp*100:.2f}%)")
+    print(f"    Accuracy on Accepted:    {acc_accepted_msp:.4f} ({acc_accepted_msp*100:.2f}%)")
+    print(f"  ─────────────────────────────────────────")
+    print(f"  Four-Criterion Rejection (deployed):")
+    print(f"    Rejection Rate:          {rejection_rate_4crit:.4f} ({rejection_rate_4crit*100:.2f}%)")
+    print(f"    Accuracy on Accepted:    {acc_accepted_4crit:.4f} ({acc_accepted_4crit*100:.2f}%)")
+    print(f"    Coverage:                {(1 - rejection_rate_4crit)*100:.2f}%")
     print("=" * 60)
 
-    if ece <= 0.0217:
-        print("\n  ✅ ECE BEATS Paper 1 benchmark (0.0217)!")
-    else:
-        print(f"\n  ⚠️  ECE is {ece:.4f} vs Paper 1's 0.0217 — discuss calibration differences in viva")
+    # ── Accuracy-Coverage Trade-Off Table ──
+    print("\n  Accuracy-Coverage Trade-Off (MSP threshold):")
+    print(f"  {'MSP ≥':>8s}  {'Coverage':>10s}  {'Accuracy':>10s}  {'Rejected':>10s}")
+    for row in acc_cov_table:
+        print(f"  {row['msp_threshold']:>8.2f}  {row['coverage_pct']:>9.2f}%  "
+              f"{row['accuracy_on_accepted_pct']:>9.2f}%  {row['rejection_pct']:>9.2f}%")
 
     # ── Bin details ──
     print("\nCalibration Bins:")
@@ -410,9 +505,18 @@ def main():
         "ece": round(ece, 4),
         "mce": round(mce, 4),
         "brier_score": round(brier, 4),
-        "rejection_rate_msp70": round(rejection_rate, 4),
-        "accuracy_on_accepted": round(acc_accepted, 4),
-        "paper1_ece_target": 0.0217,
+        "rejection_msp_only": {
+            "threshold": 0.70,
+            "rejection_rate": round(rejection_rate_msp, 4),
+            "accuracy_on_accepted": round(acc_accepted_msp, 4),
+        },
+        "rejection_four_criterion": {
+            "criteria": "MSP<0.70 OR entropy>0.5 OR top2_gap<0.20 OR posterior_std>0.15",
+            "rejection_rate": round(rejection_rate_4crit, 4),
+            "accuracy_on_accepted": round(acc_accepted_4crit, 4),
+            "coverage": round(1 - rejection_rate_4crit, 4),
+        },
+        "accuracy_coverage_table": acc_cov_table,
         "bins": bin_data,
     }
     results_path = Path(args.output).with_suffix(".json")

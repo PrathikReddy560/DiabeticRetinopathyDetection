@@ -1,0 +1,30 @@
+{
+  "model": "ganomaly_simple (Encoder-Decoder-Encoder), FP32 ONNX",
+  "img_size": 128,
+  "input_name": "input",
+  "output_names": [
+    "xhat",
+    "z",
+    "zhat"
+  ],
+  "preprocessing": "crop + CLAHE + resize 128, then x/127.5 - 1",
+  "score": "0.5 * latent_z + 0.5 * top_residual_z (top-1% residual)",
+  "threshold_youden": 0.628197779672362,
+  "znorm_params": {
+    "latent": {
+      "median": 0.06461625918745995,
+      "scale": 0.021628424280712606
+    },
+    "top_residual": {
+      "median": 0.31506502628326416,
+      "scale": 0.10564103977514266
+    },
+    "mean_residual": {
+      "median": 0.04530075006186962,
+      "scale": 0.012917789386043549
+    }
+  },
+  "fp32_test_auc": 0.9093036691190342,
+  "quantization": "FP32 (INT8 not suitable for reconstruction-based anomaly detection)",
+  "source_notebook": "Stage 1 GANomaly (notebook834f1c81b4)"
+}

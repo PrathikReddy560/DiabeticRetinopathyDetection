@@ -18,10 +18,18 @@ stage2_vbll_best/
 *.pth
 *.onnx
 *.npz
+*.db
 cache/
 .venv/
 __pycache__/
 .ipynb_checkpoints/
+
+# Local docs, drafts, and generated evaluation outputs
+Docs/
+.skills/
+*.docx
+~$*
+reliability_diagram.json
 
 # Allow deployed model files
 !deploy/raspberry_pi/models/*.onnx

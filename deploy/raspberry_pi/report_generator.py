@@ -208,7 +208,7 @@ def generate_pdf_report(record_dict, patient_name="Patient"):
 
     # 7. Edge Inference Latency Benchmark
     page.draw_rect(fitz.Rect(36, 554, 559, 592), color=hex_to_rgb('#e2e8f0'), fill=hex_to_rgb('#f8fafc'), width=1)
-    page.insert_text(fitz.Point(46, 566), 'EDGE INFERENCE BENCHMARKS (RASPBERRY PI 5 BCM2712)', fontsize=7.5, fontname='helv', color=hex_to_rgb('#005596'))
+    page.insert_text(fitz.Point(46, 566), 'EDGE INFERENCE BENCHMARKS (RASPBERRY PI 4 )', fontsize=7.5, fontname='helv', color=hex_to_rgb('#005596'))
     
     timings = full_json.get('timings') or {}
     t_pre = timings.get('preprocess_ms', 42)
